@@ -1,0 +1,137 @@
+name: Build and verify the FreeRDP USB server
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        required: true
+        type: string
+      branch:
+        required: true
+        type: string
+      enabled:
+        required: true
+        type: boolean
+
+permissions: {}
+
+jobs:
+  resolve:
+    if: inputs.enabled
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      head: ${{ steps.source.outputs.head }}
+      base: ${{ steps.source.outputs.base }}
+    steps:
+      - name: Identify the upstream PR head
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          gh api "repos/congzhangzh/FreeRDP/pulls/$PR" |
+            jq -er --arg branch "$BRANCH" --argjson number "$PR" '
+              select(.state == "open" and .number == $number and
+                     .base.repo.full_name == "congzhangzh/FreeRDP" and
+                     .base.ref == "usb-usbip-20261202.10" and
+                     .head.repo.full_name == "lowbirdui/FreeRDP" and .head.ref == $branch) |
+              select((.head.sha | test("^[0-9a-f]{40}$")) and (.base.sha | test("^[0-9a-f]{40}$"))) |
+              "head=\(.head.sha)\nbase=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: resolve
+    name: Fedora 45 / ${{ needs.resolve.outputs.head }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_SHA: ${{ needs.resolve.outputs.head }}
+      BASE_SHA: ${{ needs.resolve.outputs.base }}
+      PR: ${{ inputs.pr }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf -y install git-core tar gzip cmake ninja-build gcc gcc-c++ pkgconf-pkg-config \
+            openssl-devel zlib-devel pam-devel cjson-devel libicu-devel libuuid-devel kernel-headers \
+            libX11-devel libXext-devel libXfixes-devel libXinerama-devel libXdamage-devel \
+            libxkbfile-devel libXi-devel libXrandr-devel libXrender-devel libXcursor-devel python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lowbirdui/FreeRDP
+          ref: ${{ needs.resolve.outputs.head }}
+          persist-credentials: false
+      - name: Verify the checkout and configure the USB server
+        run: |
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$TEST_SHA"
+          {
+            echo "### [FreeRDP PR #$PR](https://github.com/congzhangzh/FreeRDP/pull/$PR)"
+            echo "Tested head: \`$TEST_SHA\` · Upstream base: \`$BASE_SHA\`"
+            echo "Workflow event commit: \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DBUILD_SHARED_LIBS=OFF \
+            -DWITH_CLIENT=OFF -DWITH_CLIENT_COMMON=OFF -DWITH_CLIENT_CHANNELS=OFF \
+            -DWITH_SERVER=ON -DWITH_SHADOW=ON -DWITH_SHADOW_X11=ON -DWITH_SHADOW_USB=ON \
+            -DCHANNEL_URBDRC=ON -DCHANNEL_URBDRC_SERVER=ON -DCHANNEL_URBDRC_CLIENT=OFF \
+            -DWITH_PROXY=OFF -DWITH_PLATFORM_SERVER=OFF -DWITH_SAMPLE=OFF -DWITH_WAYLAND=OFF \
+            -DWITH_PULSE=OFF -DWITH_ALSA=OFF -DWITH_OSS=OFF -DWITH_CUPS=OFF -DWITH_PCSC=OFF \
+            -DWITH_KRB5=OFF -DWITH_FUSE=OFF -DWITH_FFMPEG=OFF -DWITH_SWSCALE=OFF \
+            -DWITH_DSP_FFMPEG=OFF -DWITH_VIDEO_FFMPEG=OFF -DWITH_MANPAGES=OFF -DWITH_AAD=OFF \
+            -DWITH_SDL=OFF -DWITH_OPENH264=OFF -DWITH_GFX_H264=OFF -DWITH_GSM=OFF \
+            -DWITH_FAAC=OFF -DWITH_FAAD2=OFF -DWITH_LAME=OFF -DWITH_SOXR=OFF -DWITH_OPUS=OFF
+      - name: Build the Shadow listener and both native USB test drivers
+        run: cmake --build build --parallel 4 --target freerdp-shadow-cli TestUrbdrcCommon TestUrbdrcServer
+      - name: Run and verify all three USB tests
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error \
+            -R '^(TestMsUsb|TestUsbipWire|TestUrbdrcServerRequests)$' --output-junit "$GITHUB_WORKSPACE/usb-tests.xml"
+          python3 - <<'PY'
+          from collections import Counter
+          import os
+          import xml.etree.ElementTree as ET
+
+          expected = ["TestMsUsb", "TestUsbipWire", "TestUrbdrcServerRequests"]
+          cases = ET.parse("usb-tests.xml").findall(".//testcase")
+          if Counter(case.get("name") for case in cases) != Counter(expected):
+              raise SystemExit("CTest did not report exactly the three required USB tests")
+          for case in cases:
+              if case.get("status") != "run" or any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+                  raise SystemExit(f"{case.get('name')} did not pass")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              for name in expected:
+                  print(f"- PASS {name}", file=summary)
+          PY
+
+  status:
+    name: Publish the tested commit's status
+    needs: [resolve, test]
+    if: >-
+      always() && needs.resolve.result == 'success' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.repository == 'lowbirdui/FreeRDP' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Link the build result to the tested head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          RESULT: ${{ needs.test.result }}
+        run: |
+          case "$RESULT" in
+            success) state=success; description='Fedora build and all three USB CTests passed' ;;
+            failure) state=failure; description='Fedora USB build or test failed' ;;
+            *) state=error; description="Fedora USB job ended with $RESULT" ;;
+          esac
+          gh api --method POST "repos/lowbirdui/FreeRDP/statuses/$HEAD_SHA" \
+            -f state="$state" -f context='FreeRDP USB / Fedora 45' -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent

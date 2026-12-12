@@ -1,0 +1,41 @@
+name: FreeRDP USB tests
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/fedora-usb-*.yml'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/fedora-usb-*.yml'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Upstream USB pull request to test
+        type: choice
+        options: [both, '1', '2']
+        default: both
+
+permissions: {}
+
+jobs:
+  usb:
+    if: github.repository == 'lowbirdui/FreeRDP'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: '1'
+            branch: urbdrc-negotiated-device-ids
+          - pr: '2'
+            branch: urbdrc-default-control-pipe
+    name: 'Upstream PR #${{ matrix.pr }}'
+    uses: ./.github/workflows/fedora-usb-build.yml
+    permissions:
+      contents: read
+      statuses: write
+    with:
+      pr: ${{ matrix.pr }}
+      branch: ${{ matrix.branch }}
+      enabled: ${{ !inputs.pr || inputs.pr == 'both' || inputs.pr == matrix.pr }}
